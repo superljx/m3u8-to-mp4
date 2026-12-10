@@ -21,7 +21,7 @@
     </Window.Resources>
     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel Margin="28,23,28,24">
-            <TextBlock Text="本地视频工具 · 0.1" FontSize="12" Foreground="#305A6C" />
+            <TextBlock Text="本地视频工具 · 0.1.1" FontSize="12" Foreground="#305A6C" />
             <TextBlock Text="M3U8 转 MP4" FontSize="31" FontWeight="SemiBold" Margin="0,4,0,3" />
             <TextBlock Text="把本地播放列表和 TS 分片合成一个 MP4，保留原画质。"
                        FontSize="14" Foreground="#42606E" TextWrapping="Wrap" />

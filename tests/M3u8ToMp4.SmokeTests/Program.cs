@@ -3,9 +3,26 @@ using System.Globalization;
 using System.Text.Json;
 using M3u8ToMp4.Core;
 
+if (args is [var toolPath, "--convert", var inputPath, var outputPath])
+{
+    try
+    {
+        await new Mp4Converter(toolPath).ConvertAsync(inputPath, outputPath);
+        Console.WriteLine($"Exported: {Path.GetFullPath(outputPath)}");
+        return 0;
+    }
+    catch (ConversionException error)
+    {
+        Console.Error.WriteLine(error.Message);
+        Console.Error.WriteLine(error.Diagnostic);
+        return 1;
+    }
+}
+
 if (args.Length is < 2 or > 3)
 {
     Console.Error.WriteLine("Usage: SmokeTests <ffmpeg-bin-dir> <sample/index.m3u8> [sample-output.mp4]");
+    Console.Error.WriteLine("       SmokeTests <ffmpeg-bin-dir> --convert <input.m3u8> <output.mp4>");
     return 2;
 }
 
@@ -36,6 +53,28 @@ try
     Assert(Math.Abs(await VerifyMp4Async(unicodeOutput) - duration) < 0.05, "Unicode path output differs in duration.");
     Console.WriteLine("PASS Unicode and spaces in playlist, fragment and output paths");
 
+    const string streamTag = "#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=1920x1080\n";
+    var master = Path.Combine(scratch.FullName, "master.m3u8");
+    var masterOutput = Path.Combine(scratch.FullName, "master.mp4");
+    var child = Path.Combine(unicodeFolder.FullName, "子列表.m3u8");
+    await File.WriteAllTextAsync(child, sampleText.Replace(originalSegment, "分片 01.ts"));
+    await WriteMasterAsync("中文 目录/子列表.m3u8\n");
+    await converter.ConvertAsync(master, masterOutput);
+    Assert(Math.Abs(await VerifyMp4Async(masterOutput) - duration) < 0.05, "Master playlist exported the wrong media.");
+    Console.WriteLine("PASS single local variant resolves fragments relative to its child playlist");
+
+    var invalidOutput = Path.Combine(scratch.FullName, "invalid.mp4");
+    await WriteMasterAsync("https://example.invalid/media.m3u8\n");
+    await ExpectErrorAsync(master, invalidOutput, "子播放列表必须是");
+    await WriteMasterAsync("不存在.m3u8\n");
+    await ExpectErrorAsync(master, invalidOutput, "缺少子播放列表：不存在.m3u8");
+    await WriteMasterAsync("master.m3u8\n");
+    await ExpectErrorAsync(master, invalidOutput, "只支持一层主播放列表");
+    await WriteMasterAsync($"中文 目录/子列表.m3u8\n{streamTag}另一画质.m3u8\n");
+    await ExpectErrorAsync(master, invalidOutput, "包含多个画质");
+    Assert(!File.Exists(invalidOutput), "A rejected master playlist created an output file.");
+    Console.WriteLine("PASS remote, missing, nested and multiple variants are rejected");
+
     var multiList = Path.Combine(scratch.FullName, "multi.m3u8");
     var multiOutput = Path.Combine(scratch.FullName, "multi.mp4");
     using (var mux = StartTool("ffmpeg.exe",
@@ -54,7 +93,6 @@ try
     Assert(Math.Abs(multiDuration - 2 * duration) < 0.2, "Multi-fragment export is incomplete.");
     Console.WriteLine("PASS several TS fragments are joined without requiring an audio track");
 
-    var invalidOutput = Path.Combine(scratch.FullName, "invalid.mp4");
     await ExpectRejectedAsync("missing", "index/missing.ts", "缺少分片：index/missing.ts");
     Assert(!File.Exists(invalidOutput), "Missing segment created an output file.");
     Console.WriteLine("PASS missing fragment names the file and creates no output");
@@ -88,6 +126,8 @@ try
         "Cancellation left output or temporary files.");
     Console.WriteLine("PASS cancellation after FFmpeg wrote data cleans up temporary output");
     return 0;
+
+    Task WriteMasterAsync(string entries) => File.WriteAllTextAsync(master, "#EXTM3U\n" + streamTag + entries);
 
     async Task ExpectRejectedAsync(string name, string segment, string message)
     {

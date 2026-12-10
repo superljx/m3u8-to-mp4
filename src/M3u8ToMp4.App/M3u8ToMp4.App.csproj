@@ -1,0 +1,22 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <FFmpegContentDirectory Condition="'$(FFmpegContentDirectory)' == ''">$(MSBuildProjectDirectory)\..\..\tools\ffmpeg\win-x64</FFmpegContentDirectory>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\M3u8ToMp4.Core\M3u8ToMp4.Core.csproj" />
+    <Content Include="$(FFmpegContentDirectory)\**\*" Link="ffmpeg\%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <Version>0.1.0</Version>
+  </PropertyGroup>
+
+</Project>

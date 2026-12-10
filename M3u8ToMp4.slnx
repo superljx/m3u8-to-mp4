@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/M3u8ToMp4.App/M3u8ToMp4.App.csproj" />
+    <Project Path="src/M3u8ToMp4.Core/M3u8ToMp4.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/M3u8ToMp4.SmokeTests/M3u8ToMp4.SmokeTests.csproj" />
+  </Folder>
+</Solution>

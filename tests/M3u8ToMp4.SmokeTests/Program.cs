@@ -207,7 +207,63 @@ try
         "Cancellation left output or temporary files.");
     Assert(!Directory.EnumerateFiles(scratch.FullName, ".m3u8-*").Any(), "Temporary manifests were not cleaned up.");
     Console.WriteLine("PASS cancellation after FFmpeg wrote data cleans up temporary output");
+    await VerifyBatchAsync();
     return 0;
+
+    async Task VerifyBatchAsync()
+    {
+        var folders = new[] { "视频.m3u8", "缺片", "视频", "空目录", "多个列表" }
+            .Select(name => Path.Combine(scratch.FullName, name)).ToArray();
+        try
+        {
+            foreach (var folder in folders) Directory.CreateDirectory(folder);
+            var entry = Path.Combine(folders[0], "index.m3u8");
+            var localText = sampleText.Replace(originalSegment, "segment.ts");
+            File.Copy(segmentFile, Path.Combine(folders[0], "segment.ts"));
+            File.Copy(segmentFile, Path.Combine(folders[2], "segment.ts"));
+            await File.WriteAllTextAsync(entry, localText);
+            await File.WriteAllTextAsync(Path.Combine(folders[0], "extra.m3u8"), "not a playlist");
+            await File.WriteAllTextAsync(Path.Combine(folders[1], "index.m3u8"), localText);
+            await File.WriteAllTextAsync(Path.Combine(folders[2], "other.m3u8"), localText);
+            await File.WriteAllTextAsync(Path.Combine(folders[4], "a.m3u8"), localText);
+            await File.WriteAllTextAsync(Path.Combine(folders[4], "b.m3u8"), localText);
+            var existing = Path.Combine(scratch.FullName, "视频.mp4");
+            await File.WriteAllTextAsync(existing, "keep");
+            var items = ConversionBatch.Plan([.. folders, folders[0], entry]);
+            Assert(items.Count == 5 && items[0].Input == entry, "Duplicate inputs or incorrect playlist entry.");
+            Assert(Path.GetFileName(items[0].Output) == "视频 (2).mp4" && Path.GetFileName(items[2].Output) == "视频 (3).mp4",
+                "Batch naming collided with an existing or planned output.");
+            var events = new List<BatchUpdate>();
+            var results = await ConversionBatch.RunAsync(converter, items, new BatchProgress(events.Add), default);
+            Assert(results.Select(r => r.State).SequenceEqual([BatchState.Completed, BatchState.Failed,
+                BatchState.Completed, BatchState.Skipped, BatchState.Skipped]), "Unexpected batch results.");
+            Assert(events.Any(e => e.Index == 2 && e.Progress?.Percent > 0), "No progress for later item.");
+            Assert(results[1].Error?.Contains("segment.ts") == true && !File.Exists(items[1].Output), "Missing segment not reported.");
+            Assert(await File.ReadAllTextAsync(existing) == "keep", "Batch overwrote an existing file.");
+            foreach (var i in new[] { 0, 2 })
+                Assert(Math.Abs(await VerifyMp4Async(items[i].Output) - duration) < 0.05, "Incomplete batch MP4.");
+            Console.WriteLine("PASS folder entry selection, deduplication, numbering, skips and failure isolation");
+
+            var retry = ConversionBatch.Plan([folders[0], folders[2], unicodeList], folders[3]);
+            using var stop = new CancellationTokenSource();
+            var canceled = await ConversionBatch.RunAsync(converter, retry, new BatchProgress(update =>
+            {
+                if (update.Index == 1 && update.Progress?.Percent > 0) stop.Cancel();
+            }), stop.Token);
+            Assert(canceled.Select(r => r.State).SequenceEqual([BatchState.Completed, BatchState.Canceled, BatchState.Canceled]),
+                "Cancellation did not stop the remaining batch.");
+            Assert(Directory.EnumerateFiles(folders[3]).Single() == retry[0].Output, "Cancellation left unexpected files.");
+            Console.WriteLine("PASS batch cancellation preserves finished MP4 and stops pending tasks");
+        }
+        finally
+        {
+            foreach (var folder in folders.Where(Directory.Exists))
+            {
+                foreach (var file in Directory.EnumerateFiles(folder)) File.Delete(file);
+                Directory.Delete(folder);
+            }
+        }
+    }
 
     Task WriteMasterAsync(string entries) => File.WriteAllTextAsync(master, "#EXTM3U\n" + streamTag + entries);
 
@@ -281,4 +337,9 @@ static void Assert(bool condition, string failure)
 file sealed class CallbackProgress(Action<ConversionProgress> report) : IProgress<ConversionProgress>
 {
     public void Report(ConversionProgress value) => report(value);
+}
+
+file sealed class BatchProgress(Action<BatchUpdate> report) : IProgress<BatchUpdate>
+{
+    public void Report(BatchUpdate value) => report(value);
 }

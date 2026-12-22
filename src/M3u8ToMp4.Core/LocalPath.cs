@@ -35,12 +35,17 @@ internal static class LocalPath
         var path = System.IO.Path.GetFullPath(value);
         if (!string.Equals(System.IO.Path.GetExtension(path), extension, StringComparison.OrdinalIgnoreCase))
             throw new ConversionException($"文件扩展名应为 {extension}。");
+        CheckLocalDrive(path);
+        return path;
+    }
+
+    public static void CheckLocalDrive(string path)
+    {
         var root = System.IO.Path.GetPathRoot(path)!;
         if (OperatingSystem.IsWindows() &&
             (root.Length != 3 || root[1] != ':' || new DriveInfo(root).DriveType == DriveType.Network))
             throw new ConversionException("请选择本机磁盘上的路径。此版本不支持网络共享。");
 
-        return path;
     }
 
     public static void CheckNoReparsePoints(string path, HashSet<string>? checkedDirectories = null)

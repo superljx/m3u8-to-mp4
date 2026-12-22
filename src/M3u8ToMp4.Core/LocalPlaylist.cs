@@ -1,200 +1,112 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace M3u8ToMp4.Core;
 
-internal sealed record LocalPlaylist(string Path, double DurationSeconds)
+internal sealed record LocalPlaylist(MediaPlaylist Video, MediaPlaylist? Audio = null)
 {
-    private static readonly HashSet<string> MediaTags =
-    [
-        "#EXT-X-TARGETDURATION", "#EXT-X-MEDIA-SEQUENCE", "#EXT-X-PLAYLIST-TYPE",
-        "#EXT-X-PROGRAM-DATE-TIME"
-    ];
+    private sealed record Variant(string Reference, long Pixels, long Bandwidth, string? AudioGroup);
+    private sealed record AudioTrack(string Group, string? Reference, bool Default);
+    private static readonly Regex Attribute = new(
+        """\G\s*([A-Z0-9-]+)\s*=\s*(?:"([^"]*)"|([^,"]+))\s*(?:,|$)""",
+        RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
     public static async Task<LocalPlaylist> ReadAsync(string input, CancellationToken token)
     {
         var path = LocalPath.Resolve(input, ".m3u8");
+        if (Directory.Exists(path))
+            path = Path.Combine(path, "index.m3u8");
         LocalPath.CheckFile(path, "找不到所选的 M3U8 文件。");
-        return await ReadPlaylistAsync(path, allowMaster: true, token).ConfigureAwait(false);
-    }
+        var lines = await ReadLinesAsync(path, token);
+        if (!lines.Any(line => Tag(line) == "#EXT-X-STREAM-INF"))
+            return new(MediaPlaylist.Parse(path, lines, token));
 
-    private static async Task<LocalPlaylist> ReadPlaylistAsync(string path, bool allowMaster, CancellationToken token)
-    {
-        var directory = System.IO.Path.GetDirectoryName(path)!;
-        var checkedDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { directory };
-
-        using var reader = File.OpenText(path);
-        if (await reader.ReadLineAsync(token).ConfigureAwait(false) != "#EXTM3U")
-            throw new ConversionException("文件不是有效的 M3U8 播放列表：首行应为 #EXTM3U。");
-
-        var totalSeconds = 0d;
-        double? nextDuration = null;
-        var ended = false;
-        var sawMediaTag = false;
-        var expectsVariant = false;
-        string? variantPath = null;
-        while (await reader.ReadLineAsync(token).ConfigureAwait(false) is { } raw)
+        var variants = new List<Variant>();
+        var tracks = new List<AudioTrack>();
+        Dictionary<string, string>? pending = null;
+        foreach (var line in lines)
         {
             token.ThrowIfCancellationRequested();
-            var line = raw.Trim();
-            if (line.Length == 0) continue;
-
             if (line[0] != '#')
             {
-                if (expectsVariant)
-                {
-                    variantPath = ResolveLocalReference(directory, line, ".m3u8", "子播放列表");
-                    expectsVariant = false;
-                    continue;
-                }
-                if (ended || nextDuration is null)
-                    throw new ConversionException("播放列表格式不正确：分片应紧跟 EXTINF，且位于 ENDLIST 之前。");
-
-                ValidateSegment(directory, line, checkedDirectories);
-                totalSeconds += nextDuration.Value;
-                nextDuration = null;
+                if (pending is null) throw new ConversionException("主播放列表中有未声明的子列表。");
+                var resolution = pending.GetValueOrDefault("RESOLUTION")?.Split('x', 'X');
+                long pixels = resolution is [var width, var height] ? (long)Number(width) * Number(height) : 0;
+                variants.Add(new(line, pixels, Number(pending.GetValueOrDefault("BANDWIDTH")),
+                    pending.GetValueOrDefault("AUDIO")));
+                pending = null;
                 continue;
             }
-
-            var colon = line.IndexOf(':');
-            var tag = colon < 0 ? line : line[..colon];
-            if (expectsVariant && tag.StartsWith("#EXT", StringComparison.Ordinal))
-                throw new ConversionException("主播放列表缺少对应的子播放列表路径。");
-            if (tag is "#EXT-X-VERSION" or "#EXT-X-INDEPENDENT-SEGMENTS")
-                continue;
-
-            if (tag == "#EXT-X-STREAM-INF")
+            switch (Tag(line))
             {
-                if (!allowMaster)
-                    throw new ConversionException("此版本只支持一层主播放列表，请选择实际引用 TS 分片的媒体播放列表。");
-                if (sawMediaTag)
-                    throw new ConversionException("播放列表格式不正确：主播放列表不能同时包含分片记录。");
-                if (variantPath is not null)
-                    throw new ConversionException("主播放列表包含多个画质，请直接选择想转换的子播放列表。");
-                if (colon < 0 || colon == line.Length - 1)
-                    throw new ConversionException("主播放列表中的 EXT-X-STREAM-INF 格式不正确。");
-                expectsVariant = true;
-                continue;
-            }
-
-            if (tag == "#EXTINF" || tag is "#EXT-X-KEY" or "#EXT-X-ENDLIST" || MediaTags.Contains(tag))
-            {
-                if (variantPath is not null)
-                    throw new ConversionException("播放列表格式不正确：主播放列表不能同时包含分片记录。");
-                sawMediaTag = true;
-            }
-
-            if (tag == "#EXTINF")
-            {
-                var comma = line.IndexOf(',', colon + 1);
-                if (ended || nextDuration is not null || colon < 0 || comma < 0 ||
-                    !double.TryParse(line.AsSpan(colon + 1, comma - colon - 1), NumberStyles.Number,
-                        CultureInfo.InvariantCulture, out var seconds) ||
-                    !double.IsFinite(seconds) || seconds <= 0)
-                    throw new ConversionException("播放列表中有无效的分片时长。");
-                nextDuration = seconds;
-            }
-            else if (line == "#EXT-X-ENDLIST")
-            {
-                ended = true;
-            }
-            else if (tag == "#EXT-X-KEY" && colon >= 0 && line[(colon + 1)..] == "METHOD=NONE")
-            {
-                continue;
-            }
-            else if (tag.StartsWith("#EXT-X-", StringComparison.Ordinal) && !MediaTags.Contains(tag))
-            {
-                var reason = tag switch
-                {
-                    "#EXT-X-KEY" or "#EXT-X-SESSION-KEY" => "此版本不支持加密播放列表。",
-                    "#EXT-X-MEDIA" => "此版本不支持通过主播放列表合并独立音轨、字幕或其他媒体轨道。",
-                    "#EXT-X-I-FRAME-STREAM-INF" => "此版本不支持仅含关键帧的播放列表。",
-                    _ => $"此版本不支持播放列表特性：{tag}。"
-                };
-                throw new ConversionException(reason);
+                case "#EXT-X-STREAM-INF":
+                    if (pending is not null) throw new ConversionException("主播放列表缺少子列表路径。");
+                    pending = Attributes(line);
+                    break;
+                case "#EXT-X-MEDIA":
+                    var values = Attributes(line);
+                    if (values.GetValueOrDefault("TYPE") == "AUDIO" && values.TryGetValue("GROUP-ID", out var group))
+                        tracks.Add(new(group, values.GetValueOrDefault("URI"), values.GetValueOrDefault("DEFAULT") == "YES"));
+                    break;
+                case "#EXT-X-KEY" or "#EXT-X-SESSION-KEY":
+                    throw new ConversionException("此版本不支持加密播放列表。");
+                case "#EXTINF" or "#EXT-X-ENDLIST" or "#EXT-X-MAP" or "#EXT-X-BYTERANGE":
+                    throw new ConversionException("主播放列表不能同时包含媒体分片记录。");
             }
         }
+        if (pending is not null || variants.Count == 0) throw new ConversionException("主播放列表缺少子列表路径。");
 
-        if (expectsVariant)
-            throw new ConversionException("主播放列表缺少对应的子播放列表路径。");
-        if (variantPath is not null)
+        var directory = Path.GetDirectoryName(path)!;
+        ConversionException? firstError = null;
+        foreach (var variant in variants.OrderByDescending(v => v.Pixels).ThenByDescending(v => v.Bandwidth))
         {
-            LocalPath.CheckFile(variantPath, $"缺少子播放列表：{System.IO.Path.GetRelativePath(directory, variantPath)}",
-                checkedDirectories);
-            return await ReadPlaylistAsync(variantPath, allowMaster: false, token).ConfigureAwait(false);
+            try
+            {
+                var video = await ReadChildAsync(variant.Reference);
+                var track = tracks.Where(t => t.Group == variant.AudioGroup).OrderByDescending(t => t.Default).FirstOrDefault();
+                if (variant.AudioGroup != null && track == null)
+                    throw new ConversionException($"主播放列表找不到音轨组 {variant.AudioGroup}。");
+                var audio = track?.Reference is { } reference ? await ReadChildAsync(reference) : null;
+                return new(video, audio);
+            }
+            catch (ConversionException error) { firstError ??= error; }
         }
+        throw firstError!;
 
-        if (!ended)
-            throw new ConversionException("播放列表没有 ENDLIST 标记。请选择已经结束的点播列表。");
-        if (nextDuration is not null || totalSeconds <= 0 || !double.IsFinite(totalSeconds))
-            throw new ConversionException("播放列表没有完整的分片记录。");
-
-        return new LocalPlaylist(path, totalSeconds);
-    }
-
-    private static void ValidateSegment(string directory, string relative, HashSet<string> checkedDirectories)
-    {
-        var path = ResolveLocalReference(directory, relative, ".ts", "分片");
-        LocalPath.CheckFile(path, $"缺少分片：{relative}", checkedDirectories);
-        if (new FileInfo(path).Length == 0)
-            throw new ConversionException($"分片是空文件：{relative}");
-    }
-
-    private static string ResolveLocalReference(string directory, string relative, string extension, string kind)
-    {
-        if (System.IO.Path.IsPathRooted(relative) || relative.AsSpan().ContainsAny('%', '#', ':') ||
-            relative.Split(['/', '\\']).Any(part =>
-                part is "" or "." or ".." || part.TrimEnd(' ', '.') != part ||
-                part.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) >= 0))
+        async Task<MediaPlaylist> ReadChildAsync(string reference)
         {
-            throw new ConversionException(
-                $"{kind}必须是播放列表目录内的本地相对路径：{relative}");
+            var child = LocalPath.ResolveReference(directory, reference, "子播放列表", ".m3u8", ".m3u");
+            LocalPath.CheckFile(child, $"缺少子播放列表：{Path.GetRelativePath(directory, child)}");
+            return MediaPlaylist.Parse(child, await ReadLinesAsync(child, token), token);
         }
-
-        if (!string.Equals(System.IO.Path.GetExtension(relative), extension, StringComparison.OrdinalIgnoreCase))
-            throw new ConversionException($"此版本只支持本地 {extension} {kind}：{relative}");
-
-        return System.IO.Path.GetFullPath(System.IO.Path.Combine(directory, relative));
     }
-}
 
-internal static class LocalPath
-{
-    public static void CheckFile(string path, string missingMessage, HashSet<string>? checkedDirectories = null)
+    private static int Number(string? value) =>
+        int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var number) ? number : 0;
+
+    private static async Task<string[]> ReadLinesAsync(string path, CancellationToken token)
     {
-        try { CheckNoReparsePoints(path, checkedDirectories); }
-        catch (IOException error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        var lines = (await File.ReadAllLinesAsync(path, token)).Select(s => s.Trim()).Where(s => s.Length > 0).ToArray();
+        if (lines.Length == 0 || lines[0] != "#EXTM3U")
+            throw new ConversionException("文件不是有效的 M3U8 播放列表，首行应为 #EXTM3U。");
+        return lines;
+    }
+
+    internal static string Tag(string line) => line.Split(':', 2)[0];
+
+    internal static Dictionary<string, string> Attributes(string line)
+    {
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        var offset = line.IndexOf(':') + 1;
+        while (offset > 0 && offset < line.Length)
         {
-            throw new ConversionException(missingMessage);
+            var match = Attribute.Match(line, offset);
+            if (!match.Success || !values.TryAdd(match.Groups[1].Value,
+                    match.Groups[2].Success ? match.Groups[2].Value : match.Groups[3].Value.Trim()))
+                throw new ConversionException($"{Tag(line)} 的属性格式不正确。");
+            offset += match.Length;
         }
-        if (!File.Exists(path)) throw new ConversionException(missingMessage);
-    }
-
-    public static string Resolve(string value, string extension)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-            throw new ConversionException($"请选择有效的 {extension} 文件路径。");
-
-        var path = System.IO.Path.GetFullPath(value);
-        if (!string.Equals(System.IO.Path.GetExtension(path), extension, StringComparison.OrdinalIgnoreCase))
-            throw new ConversionException($"文件扩展名应为 {extension}。");
-        var root = System.IO.Path.GetPathRoot(path)!;
-        if (OperatingSystem.IsWindows() &&
-            (root.Length != 3 || root[1] != ':' || new DriveInfo(root).DriveType == DriveType.Network))
-            throw new ConversionException("请选择本机磁盘上的路径。此版本不支持网络共享。");
-
-        return path;
-    }
-
-    public static void CheckNoReparsePoints(string path, HashSet<string>? checkedDirectories = null)
-    {
-        if (checkedDirectories?.Contains(path) == true) return;
-        var parent = System.IO.Path.GetDirectoryName(path);
-        if (parent is not null)
-            CheckNoReparsePoints(parent, checkedDirectories);
-        var attributes = File.GetAttributes(path);
-        if ((attributes & FileAttributes.ReparsePoint) != 0)
-            throw new ConversionException($"此版本不支持符号链接、目录联接或云占位路径：{path}");
-        if ((attributes & FileAttributes.Directory) != 0)
-            checkedDirectories?.Add(path);
+        if (values.Count == 0) throw new ConversionException($"{Tag(line)} 缺少属性。");
+        return values;
     }
 }

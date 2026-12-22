@@ -5,7 +5,7 @@ using System.Text.Json;
 
 namespace M3u8ToMp4.Core;
 
-public enum ConversionStage { Checking, Converting, Finalizing }
+public enum ConversionStage { Checking, Converting, Verifying, Finalizing }
 
 public sealed record ConversionProgress(ConversionStage Stage, double? Percent = null);
 
@@ -40,17 +40,27 @@ public sealed class Mp4Converter
         if (!File.Exists(_ffmpeg) || !File.Exists(_ffprobe))
             throw new ConversionException("缺少 FFmpeg 组件。请在开发目录运行 scripts/Get-FFmpeg.ps1，或重新解压完整应用包。");
 
-        var audio = await ProbeAsync(playlist.Path, token).ConfigureAwait(false);
         var tempPath = Path.Combine(outputDirectory, $".m3u8-{Guid.NewGuid():N}.partial.mp4");
+        var videoList = tempPath + ".m3u8";
+        var audioList = tempPath + ".audio.m3u8";
         try
         {
+            await File.WriteAllTextAsync(videoList, playlist.Video.Manifest, token);
+            var separateAudio = playlist.Audio != null;
+            var hasAudio = await ProbeAsync(videoList, true, !separateAudio, token);
+            if (playlist.Audio is { } audio)
+            {
+                await File.WriteAllTextAsync(audioList, audio.Manifest, token);
+                await ProbeAsync(audioList, false, true, token);
+            }
             progress?.Report(new(ConversionStage.Converting, 0));
             string[] arguments =
             [
-                "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-n", "-xerror",
+                "-hide_banner", "-loglevel", "level+warning", "-nostdin", "-nostats", "-n",
                 "-abort_on", "empty_output+empty_output_stream", "-stats_period", "0.25",
-                "-progress", "pipe:1", "-protocol_whitelist", "file", "-f", "hls", "-i", playlist.Path,
-                "-map", "0:v:0", .. (audio ? new[] { "-map", "0:a:0" } : []),
+                "-progress", "pipe:1", .. Input(videoList),
+                .. (separateAudio ? Input(audioList) : []),
+                "-map", "0:v:0", .. (separateAudio || hasAudio ? new[] { "-map", separateAudio ? "1:a:0" : "0:a:0" } : []),
                 "-c", "copy", tempPath
             ];
             var highestPercent = 0d;
@@ -60,15 +70,28 @@ public sealed class Mp4Converter
                     long.TryParse(line.AsSpan("out_time_us=".Length), NumberStyles.Integer,
                         CultureInfo.InvariantCulture, out var microseconds))
                 {
-                    var percent = Math.Clamp(microseconds / 10_000d / playlist.DurationSeconds, 0d, 99d);
+                    var percent = Math.Clamp(microseconds / 10_000d / playlist.Video.DurationSeconds, 0d, 99d);
                     if (percent <= highestPercent) return;
                     highestPercent = percent;
                     progress?.Report(new(ConversionStage.Converting, percent));
                 }
             }, token).ConfigureAwait(false);
 
-            if (result.ExitCode != 0 || !File.Exists(tempPath) || new FileInfo(tempPath).Length == 0)
+            if (result.ExitCode != 0 || result.HasErrors || !File.Exists(tempPath) || new FileInfo(tempPath).Length == 0)
                 throw new ConversionException("转换失败，无法生成有效的 MP4。", result.Errors);
+
+            await VerifyOutputAsync(tempPath, playlist, separateAudio || hasAudio, token);
+            // Some recorders reset transport counters between TS files. Verify the actual
+            // decoded output if FFmpeg warned during remuxing, before committing the file.
+            if (result.Errors.Length > 0)
+            {
+                progress?.Report(new(ConversionStage.Verifying, 99));
+                var check = await RunToolAsync(_ffmpeg,
+                    ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-i", tempPath,
+                     "-map", "0:v:0", "-map", "0:a:0?", "-f", "null", "-"], _ => { }, token);
+                if (check.ExitCode != 0 || check.Errors.Length != 0)
+                    throw new ConversionException("分片拼接后音视频解码失败，请检查源文件。", check.Errors);
+            }
 
             progress?.Report(new(ConversionStage.Finalizing, 99));
             token.ThrowIfCancellationRequested();
@@ -84,25 +107,54 @@ public sealed class Mp4Converter
         finally
         {
             File.Delete(tempPath);
+            File.Delete(videoList);
+            if (playlist.Audio != null) File.Delete(audioList);
         }
     }
 
-    private async Task<bool> ProbeAsync(string playlistPath, CancellationToken token)
+    private static string[] Input(string playlistPath) =>
+        ["-protocol_whitelist", "file", "-f", "hls", "-allowed_extensions", MediaPlaylist.AllowedExtensions, "-i", playlistPath];
+
+    private async Task VerifyOutputAsync(string path, LocalPlaylist playlist, bool audio, CancellationToken token)
     {
         var json = new StringBuilder();
         var result = await RunToolAsync(_ffprobe,
-            ["-v", "error", "-protocol_whitelist", "file", "-f", "hls", "-show_entries",
-                "stream=codec_type,codec_name", "-of", "json", "-i", playlistPath],
+            ["-v", "error", "-protocol_whitelist", "file", "-show_entries", "stream=codec_type,duration",
+                "-of", "json", "-i", path], line => json.AppendLine(line), token);
+        if (result.ExitCode != 0)
+            throw new ConversionException("无法校验输出的 MP4。", result.Errors);
+        using var doc = JsonDocument.Parse(json.ToString());
+        var streams = doc.RootElement.GetProperty("streams").EnumerateArray().ToArray();
+        CheckDuration("video", playlist.Video.DurationSeconds);
+        if (audio) CheckDuration("audio", (playlist.Audio ?? playlist.Video).DurationSeconds);
+
+        void CheckDuration(string type, double expected)
+        {
+            var stream = streams.FirstOrDefault(s => s.GetProperty("codec_type").GetString() == type);
+            if (stream.ValueKind != JsonValueKind.Object || !stream.TryGetProperty("duration", out var value) ||
+                !double.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) ||
+                !double.IsFinite(seconds) || seconds <= 0 || seconds < expected - Math.Max(1, expected * 0.005))
+                throw new ConversionException($"输出的{(type == "video" ? "视频" : "音频")}时长不足，请检查分片是否完整。");
+        }
+    }
+
+    private async Task<bool> ProbeAsync(string playlistPath, bool requireVideo, bool checkAudio, CancellationToken token)
+    {
+        var json = new StringBuilder();
+        var result = await RunToolAsync(_ffprobe,
+            ["-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "json", .. Input(playlistPath)],
             line => json.AppendLine(line), token).ConfigureAwait(false);
 
         if (result.ExitCode != 0)
-            throw new ConversionException("读取音视频信息失败，请检查 TS 分片是否可以正常播放。", result.Errors);
+            throw new ConversionException("读取音视频信息失败，请检查分片和初始化文件。", result.Errors);
 
         using var document = JsonDocument.Parse(json.ToString());
         var streams = document.RootElement.GetProperty("streams").EnumerateArray().ToArray();
         var video = FirstCodec(streams, "video");
         var audio = FirstCodec(streams, "audio");
-        if (video != "h264" || (audio is not null && audio != "aac"))
+        if (!requireVideo && audio == null)
+            throw new ConversionException("所选独立音轨中没有可用的音频。");
+        if ((requireVideo && video != "h264") || (checkAudio && audio is not null && audio != "aac"))
             throw new ConversionException(
                 $"此版本只支持 H.264 视频及 AAC 音频（也可无声）。检测到：视频 {video ?? "无"}，音频 {audio ?? "无"}。");
 
@@ -117,7 +169,7 @@ public sealed class Mp4Converter
         return null;
     }
 
-    private static async Task<(int ExitCode, string Errors)> RunToolAsync(
+    private static async Task<(int ExitCode, string Errors, bool HasErrors)> RunToolAsync(
         string executable, IEnumerable<string> arguments, Action<string> stdout, CancellationToken token)
     {
         var start = new ProcessStartInfo(executable)
@@ -142,15 +194,17 @@ public sealed class Mp4Converter
         });
 
         var errors = new StringBuilder();
+        var hasErrors = false;
         var readErrors = ReadLinesAsync(process.StandardError, line =>
         {
+            hasErrors |= line.Contains("[error]") || line.Contains("[fatal]") || line.Contains("[panic]");
             errors.AppendLine(line);
             if (errors.Length > 6000) errors.Remove(0, errors.Length - 6000);
         });
         await Task.WhenAll(process.WaitForExitAsync(), ReadLinesAsync(process.StandardOutput, stdout), readErrors)
             .ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
-        return (process.ExitCode, errors.ToString().Trim());
+        return (process.ExitCode, errors.ToString().Trim(), hasErrors);
     }
 
     private static async Task ReadLinesAsync(StreamReader reader, Action<string> handle)

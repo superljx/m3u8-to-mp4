@@ -71,9 +71,42 @@ try
     await WriteMasterAsync("master.m3u8\n");
     await ExpectErrorAsync(master, invalidOutput, "只支持一层主播放列表");
     await WriteMasterAsync($"中文 目录/子列表.m3u8\n{streamTag}另一画质.m3u8\n");
-    await ExpectErrorAsync(master, invalidOutput, "包含多个画质");
+    var fallbackOutput = Path.Combine(scratch.FullName, "fallback.mp4");
+    await converter.ConvertAsync(master, fallbackOutput);
+    Assert(Math.Abs(await VerifyMp4Async(fallbackOutput) - duration) < 0.05, "Missing alternate affected export.");
     Assert(!File.Exists(invalidOutput), "A rejected master playlist created an output file.");
-    Console.WriteLine("PASS remote, missing, nested and multiple variants are rejected");
+    Console.WriteLine("PASS remote, missing and nested lists rejected, multiple variants accepted");
+
+    var metadata = Path.Combine(scratch.FullName, "metadata.m3u8");
+    var metadataOutput = Path.Combine(scratch.FullName, "metadata.mp4");
+    var metadataTags = """
+        #EXT-X-ALLOW-CACHE:YES
+        #EXT-X-START:TIME-OFFSET=1.0
+        #EXT-X-DATERANGE:ID="test",START-DATE="2020-01-01T00:00:00Z"
+        #EXT-X-DISCONTINUITY-SEQUENCE:1
+        #EXT-X-DISCONTINUITY
+        #EXT-X-CUE-OUT:15
+        #EXT-X-CUSTOM-DATA:URI="https://example.invalid/metadata"
+        #EXT-X-KEY:METHOD=NONE
+        """;
+    var listText = sampleText.Replace(originalSegment, "./中文%20目录/分片%2001.ts?download=1");
+    await File.WriteAllTextAsync(metadata, listText.Replace("#EXTINF:", metadataTags + "\n#EXTINF:"));
+    await converter.ConvertAsync(metadata, metadataOutput);
+    Assert(Math.Abs(await VerifyMp4Async(metadataOutput) - duration) < 0.05, "Metadata changed the output.");
+    Console.WriteLine("PASS legacy, vendor, date and discontinuity tags, escaped paths and local query strings");
+    foreach (var (tag, reason) in new[]
+    {
+        ("#EXT-X-MAP:URI=\"https://example.invalid/init.mp4\"", "本地相对路径"),
+        ("#EXT-X-MAP:URI=\"%2e%2e/init.mp4\"", "本地相对路径"),
+        ("#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"", "不支持加密"),
+        ("#EXT-X-GAP", "缺失内容"),
+        ("#EXT-X-BYTERANGE:999999999@0", "BYTERANGE")
+    })
+    {
+        await File.WriteAllTextAsync(metadata, listText.Replace("#EXTINF:", tag + "\n#EXTINF:"));
+        await ExpectErrorAsync(metadata, invalidOutput, reason);
+    }
+    Console.WriteLine("PASS remote and escaping maps, encrypted, gapped and out-of-bounds inputs rejected");
 
     var multiList = Path.Combine(scratch.FullName, "multi.m3u8");
     var multiOutput = Path.Combine(scratch.FullName, "multi.mp4");
@@ -92,6 +125,54 @@ try
     var multiDuration = await VerifyMp4Async(multiOutput, hasAudio: false);
     Assert(Math.Abs(multiDuration - 2 * duration) < 0.2, "Multi-fragment export is incomplete.");
     Console.WriteLine("PASS several TS fragments are joined without requiring an audio track");
+
+    var audioList = Path.Combine(scratch.FullName, "audio.m3u8");
+    await GenerateAsync(["-stream_loop", "1", "-i", segmentFile, "-vn", "-c:a", "copy",
+        "-hls_time", "3", "-hls_playlist_type", "vod", audioList]);
+    var separateOutput = Path.Combine(scratch.FullName, "separate.mp4");
+    await File.WriteAllTextAsync(master, """
+        #EXTM3U
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Original, default",DEFAULT=YES,URI="audio.m3u8"
+        #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="text",URI="missing.m3u8"
+        #EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=1,URI="unused.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=320x180
+        中文 目录/子列表.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080
+        missing.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=2000000,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1280x720,AUDIO="a"
+        multi.m3u8
+        """);
+    await converter.ConvertAsync(master, separateOutput);
+    Assert(Math.Abs(await VerifyMp4Async(separateOutput) - multiDuration) < 0.2, "Wrong local quality or missing AAC.");
+    Console.WriteLine("PASS highest complete variant with separate audio and extra renditions");
+
+    var fragmentedList = Path.Combine(scratch.FullName, "fragmented.m3u8");
+    var fragmentedOutput = Path.Combine(scratch.FullName, "fragmented.mp4");
+    await GenerateAsync(["-i", sampleOutput, "-c", "copy", "-hls_time", "1", "-hls_playlist_type", "vod",
+        "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4", fragmentedList]);
+    await converter.ConvertAsync(fragmentedList, fragmentedOutput);
+    Assert(Math.Abs(await VerifyMp4Async(fragmentedOutput) - duration) < 0.2, "Fragmented MP4 duration mismatch.");
+    File.Delete(Path.Combine(scratch.FullName, "init.mp4"));
+    await ExpectErrorAsync(fragmentedList, invalidOutput, "缺少初始化片段");
+    Console.WriteLine("PASS separate EXT-X-MAP initialization file and .m4s fragments");
+
+    foreach (var mode in new[] { "fmp4", "mpegts" })
+    {
+        var rangeList = Path.Combine(scratch.FullName, mode + ".m3u8");
+        var rangeOutput = Path.Combine(scratch.FullName, mode + "-output.mp4");
+        await GenerateAsync(["-i", sampleOutput, "-c", "copy", "-hls_time", "1", "-hls_playlist_type", "vod",
+            "-hls_segment_type", mode, "-hls_flags", "single_file", rangeList]);
+        var rangeLines = await File.ReadAllLinesAsync(rangeList);
+        var rangeCount = 0;
+        for (int i = 0; i < rangeLines.Length; i++)
+            if (rangeLines[i].StartsWith("#EXT-X-BYTERANGE:") && ++rangeCount > 1)
+                rangeLines[i] = rangeLines[i].Split('@')[0];
+        Assert(rangeCount >= 1, "Missing byte range in fixture");
+        await File.WriteAllLinesAsync(rangeList, rangeLines);
+        await converter.ConvertAsync(rangeList, rangeOutput);
+        Assert(Math.Abs(await VerifyMp4Async(rangeOutput) - duration) < 0.2, "Single-file export duration mismatch.");
+        Console.WriteLine($"PASS {mode} byte ranges ({rangeCount} segments)");
+    }
 
     await ExpectRejectedAsync("missing", "index/missing.ts", "缺少分片：index/missing.ts");
     Assert(!File.Exists(invalidOutput), "Missing segment created an output file.");
@@ -124,6 +205,7 @@ try
     Assert(sawTemporaryOutput, "Cancellation did not exercise temporary-file cleanup.");
     Assert(!File.Exists(canceledOutput) && !Directory.EnumerateFiles(scratch.FullName, "*.partial.mp4").Any(),
         "Cancellation left output or temporary files.");
+    Assert(!Directory.EnumerateFiles(scratch.FullName, ".m3u8-*").Any(), "Temporary manifests were not cleaned up.");
     Console.WriteLine("PASS cancellation after FFmpeg wrote data cleans up temporary output");
     return 0;
 
@@ -157,6 +239,13 @@ async Task ExpectErrorAsync(string input, string output, string expected)
     throw new InvalidOperationException($"Expected rejection: {expected}");
 }
 
+async Task GenerateAsync(string[] arguments)
+{
+    using var mux = StartTool("ffmpeg.exe", ["-v", "error", "-nostdin", .. arguments]);
+    await mux.WaitForExitAsync();
+    Assert(mux.ExitCode == 0, "Could not generate fixture.");
+}
+
 async Task<double> VerifyMp4Async(string file, bool hasAudio = true)
 {
     using var probe = StartTool("ffprobe.exe",
@@ -177,6 +266,7 @@ Process StartTool(string name, string[] arguments)
 {
     var start = new ProcessStartInfo(Path.Combine(toolDirectory, name))
     {
+        WorkingDirectory = scratch.FullName,
         UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true
     };
     foreach (var argument in arguments) start.ArgumentList.Add(argument);

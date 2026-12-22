@@ -21,9 +21,9 @@
     </Window.Resources>
     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel Margin="28,23,28,24">
-            <TextBlock Text="本地视频工具 · 0.1.1" FontSize="12" Foreground="#305A6C" />
+            <TextBlock Text="本地视频工具 · 0.2.0" FontSize="12" Foreground="#305A6C" />
             <TextBlock Text="M3U8 转 MP4" FontSize="31" FontWeight="SemiBold" Margin="0,4,0,3" />
-            <TextBlock Text="把本地播放列表和 TS 分片合成一个 MP4，保留原画质。"
+            <TextBlock Text="合并本地 TS 或 fMP4 分片。多画质列表优先选择分片齐全的最高画质。"
                        FontSize="14" Foreground="#42606E" TextWrapping="Wrap" />
             <Border Background="#FFFFFF" BorderBrush="#DAE4E8" BorderThickness="1" CornerRadius="10"
                     Padding="18" Margin="0,18,0,0">
@@ -31,7 +31,7 @@
                     <Border Background="#EAF5F5" BorderBrush="#ADCDCF" BorderThickness="1"
                             CornerRadius="7" Padding="13" Margin="0,0,0,14"
                             AllowDrop="True" PreviewDragOver="PlaylistDragOver" Drop="PlaylistDrop">
-                        <TextBlock Text="把 .m3u8 文件拖到这里" FontSize="15" FontWeight="SemiBold"
+                        <TextBlock Text="拖入 .m3u8 文件或包含 index.m3u8 的文件夹" FontSize="15" FontWeight="SemiBold"
                                    HorizontalAlignment="Center" />
                     </Border>
                     <TextBlock Text="播放列表" FontWeight="SemiBold" Margin="0,0,0,5" />
@@ -56,7 +56,7 @@
             </StackPanel>
             <ProgressBar x:Name="JobProgress" Margin="0,14,0,7" Height="8" Minimum="0" Maximum="100"
                          Foreground="#167D77" AutomationProperties.Name="转换进度" />
-            <TextBlock x:Name="StatusText" Text="请选择包含本地 TS 分片的点播列表。"
+            <TextBlock x:Name="StatusText" Text="请选择包含本地分片的点播列表。"
                        TextWrapping="Wrap" FontSize="13" AutomationProperties.LiveSetting="Polite" />
             <Expander x:Name="DetailsPanel" Header="查看详细错误" Visibility="Collapsed" Margin="0,10,0,0">
                 <TextBox x:Name="DetailsText" IsReadOnly="True" TextWrapping="Wrap"

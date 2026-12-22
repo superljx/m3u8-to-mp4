@@ -36,10 +36,13 @@ public partial class MainWindow : Window
         e.Handled = true;
     }
 
-    private static string? GetDroppedPlaylist(IDataObject data) =>
-        data.GetData(DataFormats.FileDrop) is string[] { Length: 1 } files &&
-        string.Equals(Path.GetExtension(files[0]), ".m3u8", StringComparison.OrdinalIgnoreCase)
-            ? files[0] : null;
+    private static string? GetDroppedPlaylist(IDataObject data)
+    {
+        if (data.GetData(DataFormats.FileDrop) is not string[] { Length: 1 } files) return null;
+        var path = files[0];
+        if (Directory.Exists(path)) path = Path.Combine(path, "index.m3u8");
+        return Path.GetExtension(path).Equals(".m3u8", StringComparison.OrdinalIgnoreCase) ? path : null;
+    }
 
     private void SetInput(string file)
     {
@@ -93,6 +96,7 @@ public partial class MainWindow : Window
             StatusText.Text = update.Stage switch
             {
                 ConversionStage.Checking => "正在检查播放列表、分片和音视频格式…",
+                ConversionStage.Verifying => "正在校验合并后的音视频，请稍候…",
                 ConversionStage.Finalizing => "正在保存 MP4…",
                 _ => $"正在转换… {update.Percent.GetValueOrDefault():0}%"
             };
